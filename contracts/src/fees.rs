@@ -251,12 +251,18 @@ pub fn compute_fees(
 
     let payer = sponsor.unwrap_or(config.default_payer);
 
-    Ok(FeeBreakdown {
+    let breakdown = FeeBreakdown {
         principal,
         protocol_fee,
         network_fee,
         payer,
-    })
+    };
+    // The individual fees are computed in u128 and always fit in u64 at the
+    // bounded rates above, but principal + fees can still exceed u64 for a
+    // near-max principal. Reject that here instead of handing callers a
+    // breakdown whose total debit cannot be represented.
+    breakdown.total_debit()?;
+    Ok(breakdown)
 }
 
 #[cfg(test)]
