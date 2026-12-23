@@ -14,14 +14,26 @@ import logger from "../utils/logger.js";
  * @param {number} options.windowMs - Refill window in ms (e.g., 60 * 60 * 1000 for hour)
  * @param {number} options.max - Capacity (max tokens)
  * @param {string} options.keyPrefix - Prefix for Redis keys
+ * @param {number} [options.retryAfterSeconds] - Retry-After sent with the
+ *   fail-closed 503 when Redis is unavailable (default 60)
  */
+export const RATE_LIMIT_UNAVAILABLE_RETRY_AFTER_SECONDS = 60;
+
 export const rateLimit = (options = {}) => {
   const {
     endpointName = "api",
     windowMs = 60 * 60 * 1000,
     max = 1000,
-    keyPrefix = "ratelimit"
+    keyPrefix = "ratelimit",
+    retryAfterSeconds = RATE_LIMIT_UNAVAILABLE_RETRY_AFTER_SECONDS
   } = options;
+
+  // A misconfigured retry hint must not turn the 503 into a tight retry
+  // loop (0/negative) or a nonsensical header (NaN/Infinity).
+  const unavailableRetryAfter =
+    Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+      ? Math.ceil(retryAfterSeconds)
+      : RATE_LIMIT_UNAVAILABLE_RETRY_AFTER_SECONDS;
 
   return async (req, res, next) => {
     // 1. IP Whitelist bypass
@@ -49,18 +61,40 @@ export const rateLimit = (options = {}) => {
       }
     }
 
-    // 4. Consume token
-    const { allowed, remaining, error } = await RateLimitService.consume(
-      redisKey,
-      capacity,
-      refillRatePerMs
-    );
+    // 4. Consume token. RateLimitService.consume() reports a Redis failure
+    // as { error } rather than throwing, but treat a throw the same way so
+    // no failure mode of the limiter can silently disable it.
+    let consumeResult;
+    try {
+      consumeResult = await RateLimitService.consume(
+        redisKey,
+        capacity,
+        refillRatePerMs
+      );
+    } catch (err) {
+      consumeResult = { allowed: false, remaining: 0, error: err };
+    }
+    const { allowed, remaining, error } = consumeResult;
 
-    // Redis is unreachable — fail open so an outage doesn't take down the API.
-    // Rely on the warning log (and any downstream Sentry alerting) to surface it.
+    // Redis is unreachable — fail closed. Allowing the request here would
+    // turn a Redis outage into a complete rate-limit bypass on payment
+    // and auth endpoints, so reject with 503 + Retry-After instead of
+    // calling next(). The internal error is logged, not leaked to clients.
+    // (Explicitly whitelisted IPs above are unaffected: that bypass is an
+    // operator decision, not an outage fallback.)
     if (error) {
-      logger.warn(`[RateLimiter] Redis unavailable, allowing request for ${redisKey}`, { endpointName, error });
-      return next();
+      logger.error(
+        `[RateLimiter] Redis unavailable, rejecting request for ${redisKey}`,
+        { endpointName, error }
+      );
+      res.setHeader("Retry-After", unavailableRetryAfter);
+      res.setHeader("X-RateLimit-Limit", String(Math.floor(capacity)));
+      res.setHeader("X-RateLimit-Remaining", 0);
+      return res.status(503).json({
+        error: "Service unavailable",
+        message: "Rate limiting is temporarily unavailable. Please try again later.",
+        retryAfter: unavailableRetryAfter
+      });
     }
 
     // 5. Set Headers

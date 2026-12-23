@@ -24,6 +24,9 @@ describe("RateLimiter Middleware", () => {
       json: jest.fn(),
     };
     next = jest.fn();
+    // The whitelist test sets IP_WHITELIST for this same IP; without
+    // clearing it, every later test would silently bypass the limiter.
+    delete process.env.IP_WHITELIST;
     jest.clearAllMocks();
   });
 
@@ -88,6 +91,79 @@ describe("RateLimiter Middleware", () => {
     await middleware(req, res, next);
 
     expect(res.setHeader).toHaveBeenCalledWith("Retry-After", expect.any(Number));
+  });
+
+  // #1079: a Redis outage must fail closed, not silently disable limits.
+  it("fails closed with 503 + Retry-After when Redis is unavailable", async () => {
+    RateLimitService.consume.mockResolvedValue({
+      allowed: false,
+      remaining: 0,
+      error: "Redis utility failure",
+    });
+
+    const middleware = rateLimit({ endpointName: "login", max: 5, windowMs: 900000 });
+    await middleware(req, res, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(503);
+    expect(res.setHeader).toHaveBeenCalledWith("Retry-After", 60);
+    expect(res.setHeader).toHaveBeenCalledWith("X-RateLimit-Remaining", 0);
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({
+      error: "Service unavailable",
+      retryAfter: 60,
+    }));
+    // The internal Redis error must not leak to the client.
+    expect(JSON.stringify(res.json.mock.calls)).not.toContain("Redis utility failure");
+  });
+
+  it("fails closed with 503 when consume() throws instead of returning an error", async () => {
+    RateLimitService.consume.mockRejectedValue(new Error("ECONNREFUSED"));
+
+    const middleware = rateLimit({ endpointName: "api", max: 10, windowMs: 1000 });
+    await middleware(req, res, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(503);
+    expect(res.setHeader).toHaveBeenCalledWith("Retry-After", 60);
+  });
+
+  it("honours a configured retryAfterSeconds on the 503", async () => {
+    RateLimitService.consume.mockResolvedValue({
+      allowed: false,
+      remaining: 0,
+      error: "Redis utility failure",
+    });
+
+    const middleware = rateLimit({
+      endpointName: "api",
+      max: 10,
+      windowMs: 1000,
+      retryAfterSeconds: 30,
+    });
+    await middleware(req, res, next);
+
+    expect(res.status).toHaveBeenCalledWith(503);
+    expect(res.setHeader).toHaveBeenCalledWith("Retry-After", 30);
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ retryAfter: 30 }));
+  });
+
+  it("falls back to the default Retry-After for an invalid retryAfterSeconds", async () => {
+    RateLimitService.consume.mockResolvedValue({
+      allowed: false,
+      remaining: 0,
+      error: "Redis utility failure",
+    });
+
+    const middleware = rateLimit({
+      endpointName: "api",
+      max: 10,
+      windowMs: 1000,
+      retryAfterSeconds: 0,
+    });
+    await middleware(req, res, next);
+
+    expect(res.status).toHaveBeenCalledWith(503);
+    expect(res.setHeader).toHaveBeenCalledWith("Retry-After", 60);
   });
 });
 
